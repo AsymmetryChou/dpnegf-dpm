@@ -90,10 +90,11 @@ first validates a quadratic-model vertex with a real spectrum, and the
 effective-mass stage reuses global, refinement, and identity-validated
 `bands.npz` samples as a nonuniform local pool. Adjacent-window mass stability,
 fit residual, curvature allowance, and a real vertex-energy check must all
-pass; otherwise the calculation falls back to the original `5 → 9 → 17`
-nested algorithm without discarding cached spectra. Set
-`sampling_strategy="nested"` explicitly to require the original convergence
-path.
+pass; otherwise it falls back to an independent `nested-cached` convergence
+history that reuses nearby real adaptive samples before requesting new spectra.
+The fallback marker and sample pool are preserved for resume. Set
+`sampling_strategy="nested"` explicitly to require the original uniform-grid
+convergence path.
 
 ## Requirements
 
