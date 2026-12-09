@@ -163,15 +163,56 @@ def test_adaptive_nonparabolic_window_refinement_improves_mass():
     assert abs(result["electron"]["mass_over_m0"] - exact_mass) < abs(history[0]["mass_over_m0"] - exact_mass)
 
 
-def test_adaptive_flat_bands_fall_back_to_nested_diagnosis():
+def test_cached_nested_fit_reuses_nearby_adaptive_samples():
+    base = _quadratic_evaluator()
+    calls = []
+
+    def evaluate(coordinate, source="effective_mass"):
+        calls.append(round(float(coordinate), 12))
+        return base(coordinate, source)
+
+    calculator = EffectiveMassCalculator(
+        _result(), evaluate,
+        options={"initial_half_width": 0.05, "sampling_strategy": "nested"},
+    )
+    edge = calculator._edge_definition("electron")
+    pool = {}
+    calculator._sample_at_offset(edge, pool, 0.051)
+    calls.clear()
+
+    fit = calculator._fit_level(edge, 0.05, 0, 0, pool=pool)
+
+    assert fit["sampling_strategy"] == "nested-cached"
+    assert 0.45 not in calls
+    assert any(item["offset_fractional"] == pytest.approx(0.051) for item in fit["samples"])
+    assert fit["mass_over_m0"] == pytest.approx(_MASS_CONSTANT_EV_A2 / 4.0)
+
+
+def test_adaptive_flat_bands_fall_back_to_nested_diagnosis(tmp_path):
     result = EffectiveMassCalculator(
         _result(),
         _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
         options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+        results_path=tmp_path,
     ).compute()
 
     assert result["electron"]["status"] == "unresolved_curvature"
     assert result["hole"]["status"] == "unresolved_curvature"
+    assert result["electron"]["history"][0]["sampling_strategy"] == "nested-cached"
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["edges"]["electron"]["fallback_to_nested"] is True
+    assert state["edges"]["electron"]["adaptive_pool"]
+
+    resumed = EffectiveMassCalculator(
+        _result(),
+        _quadratic_evaluator(electron_curvature=0.0, hole_curvature=0.0),
+        options={"initial_half_width": 0.05, "sampling_strategy": "adaptive"},
+        results_path=tmp_path,
+    )
+    with patch.object(resumed, "_compute_edge_adaptive", side_effect=AssertionError("must stay nested")):
+        repeated = resumed.compute()
+    assert repeated["electron"]["status"] == "unresolved_curvature"
+    assert repeated["hole"]["status"] == "unresolved_curvature"
 
 
 def test_gamma_and_zone_boundary_use_symmetry_without_leaving_half_bz():

@@ -343,22 +343,45 @@ class EffectiveMassCalculator:
             "samples": samples,
         }
 
-    def _fit_level(self, edge, half_width, density_level, window_index):
+    def _fit_level(self, edge, half_width, density_level, window_index, pool=None):
         intervals = 4 * 2 ** int(density_level)
         offsets = np.linspace(-half_width, half_width, intervals + 1)
         samples = []
+        used = set()
+        tolerance = float(offsets[1] - offsets[0]) / 4.0 + 1e-12
         for offset in offsets:
-            coordinate = self._mapped_coordinate(edge["center"], float(offset))
-            item = self._evaluate(coordinate, source="effective_mass")
-            energy, allowance = item["spectrum"][edge["rank"]]
-            samples.append({
-                "offset_fractional": float(offset),
-                "coordinate_fractional": float(coordinate),
-                "energy_eV": float(energy),
-                "allowance_eV": float(allowance),
-            })
+            if pool is None or abs(offset) <= 1e-14:
+                nearest = None if pool is None else self._sample_at_offset(edge, pool, float(offset))
+            else:
+                candidates = [
+                    sample for sample in pool.values()
+                    if self._pool_key(sample) not in used
+                ]
+                nearest = min(
+                    candidates,
+                    key=lambda sample: abs(sample["offset_fractional"] - offset),
+                ) if candidates else None
+                if nearest is None or abs(nearest["offset_fractional"] - offset) > tolerance:
+                    nearest = None
+            if nearest is None:
+                if pool is None:
+                    coordinate = self._mapped_coordinate(edge["center"], float(offset))
+                    item = self._evaluate(coordinate, source="effective_mass")
+                    energy, allowance = item["spectrum"][edge["rank"]]
+                    nearest = {
+                        "offset_fractional": float(offset),
+                        "coordinate_fractional": float(coordinate),
+                        "energy_eV": float(energy),
+                        "allowance_eV": float(allowance),
+                    }
+                else:
+                    nearest = self._sample_at_offset(edge, pool, float(offset))
+            samples.append(nearest)
+            if pool is not None:
+                used.add(self._pool_key(nearest))
         return self._make_fit(
             edge, half_width, density_level, window_index, samples,
+            sampling_strategy="nested" if pool is None else "nested-cached",
         )
 
     @staticmethod
@@ -600,7 +623,10 @@ class EffectiveMassCalculator:
             "effective mass %s: adaptive sampling did not converge; falling back to nested grids.",
             label,
         )
-        self._edge_states[label] = {}
+        self._edge_states[label] = {
+            "fallback_to_nested": True,
+            "adaptive_pool": list(pool.values()),
+        }
         return self._compute_edge_nested(label)
 
     def _compute_edge(self, label):
@@ -609,6 +635,8 @@ class EffectiveMassCalculator:
             result = dict(saved["result"])
             result["history"] = saved.get("history", [])
             return result
+        if saved.get("fallback_to_nested"):
+            return self._compute_edge_nested(label)
         if self.options["sampling_strategy"] == "adaptive":
             return self._compute_edge_adaptive(label)
         return self._compute_edge_nested(label)
@@ -620,6 +648,16 @@ class EffectiveMassCalculator:
             result = dict(saved["result"])
             result["history"] = saved.get("history", [])
             return result
+        fallback_to_nested = bool(saved.get("fallback_to_nested"))
+        pool = self._adaptive_pool(label, edge) if fallback_to_nested else None
+
+        def persist_nested(state, status):
+            if fallback_to_nested:
+                state["fallback_to_nested"] = True
+                state["adaptive_pool"] = list(pool.values())
+            self._edge_states[label] = state
+            self._persist_state(status)
+
         degeneracy = self._degeneracy_status(edge)
         if degeneracy is not None:
             result = {
@@ -631,8 +669,7 @@ class EffectiveMassCalculator:
                 "k_fractional": list(map(float, edge["k_fractional"])),
                 "history": saved.get("history", []),
             }
-            self._edge_states[label] = {"result": result, "history": result["history"]}
-            self._persist_state("partially_converged")
+            persist_nested({"result": result, "history": result["history"]}, "partially_converged")
             return result
 
         history = saved.get("history", [])
@@ -648,7 +685,7 @@ class EffectiveMassCalculator:
             half_width = float(checkpoint["half_width"])
             window_index = int(checkpoint["window_index"])
             level = int(checkpoint["next_density_level"])
-            fit = self._fit_level(edge, half_width, level, window_index)
+            fit = self._fit_level(edge, half_width, level, window_index, pool=pool)
             mass = fit["mass_over_m0"]
             previous_mass = checkpoint.get("previous_mass")
             absolute_change, relative_change = self._change(mass, previous_mass)
@@ -693,8 +730,7 @@ class EffectiveMassCalculator:
 
             if terminal is not None:
                 result = self._terminal_result(label, edge, fit, history, terminal)
-                self._edge_states[label] = {"result": result, "history": history}
-                self._persist_state("partially_converged")
+                persist_nested({"result": result, "history": history}, "partially_converged")
                 return result
 
             if shrink:
@@ -715,8 +751,7 @@ class EffectiveMassCalculator:
                     "stable_count": stable_count,
                     "reference_mass": checkpoint.get("reference_mass"),
                 }
-            self._edge_states[label] = {"checkpoint": checkpoint, "history": history}
-            self._persist_state("running")
+            persist_nested({"checkpoint": checkpoint, "history": history}, "running")
 
     def _save_outputs(self, result):
         if self.results_path is None:
