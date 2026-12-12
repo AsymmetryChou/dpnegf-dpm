@@ -96,6 +96,60 @@ The fallback marker and sample pool are preserved for resume. Set
 `sampling_strategy="nested"` explicitly to require the original uniform-grid
 convergence path.
 
+### Five-point finite-difference strategy
+
+Set `"sampling_strategy": "five_point"` to replace the local fitting grids with
+Richardson-extrapolated five-point derivatives. The default remains `adaptive`;
+the other strategies are unchanged. A five-point configuration is:
+
+```jsonc
+"effective_mass_options": {
+  "sampling_strategy": "five_point",
+  "initial_half_width": 0.0078125, // fractional-k outer half-width; null uses one final global-grid spacing
+  "max_refinements": 4,            // at most four halvings after the initial template at the same center
+  "position_tol": 1e-5,            // fractional-k stationary-position tolerance
+  "absolute_tol": 0.01,            // m0
+  "relative_tol": 0.05
+}
+```
+
+The first template samples offsets `-h, -h/2, 0, h/2, h`; the next template
+halves `h` and reuses its center and two inner points. A fixed interior edge
+therefore needs at most seven distinct spectrum keys for the first two levels
+(six new keys if the center is already cached). At exactly Γ or the zone
+boundary, symmetry reduces two levels to four distinct keys. This count does
+not include global band-edge search or any stationary-center correction.
+
+Each estimate checks the curvature sign, adjacent-band separation, propagated
+spectrum allowances, discretization error, gradient-derived position error, and
+the actual neighboring energies. An offset center can be corrected at most
+twice, with every candidate verified by a real spectrum. Failure returns an
+explicit status such as `stencil_unavailable`, `degenerate_edge`,
+`edge_position_unresolved`, `spectral_resolution_limited`, or
+`wrong_curvature_sign`; `mass_over_m0` is then `null`, while a resolved estimate
+is retained in `last_estimate_over_m0`. Use `bands_per_side >= 2` so both
+neighbours of an interior target band are available.
+
+To reuse an existing CLI bandgap without repeating its global search:
+
+```python
+from dpnegf.band.effective_mass import EffectiveMassCalculator
+
+calculator = EffectiveMassCalculator.from_bandgap_cache(
+    "output_cli",
+    options={"sampling_strategy": "five_point"},
+    results_path="output_cli/results/effective_mass_five_point",
+)
+result = calculator.compute()
+```
+
+Five-point outputs additionally record `seed_k_fractional`, the corrected
+`k_fractional`, `step_fractional`, `step_inv_angstrom`, `gradient_eV_A`,
+`position_error_fractional`, `min_band_separation_eV`, and
+`mass_interval_over_m0`. The frozen `gap.json` is not modified. Spectra migrated
+through the approximate H/S content check are isolated from this strategy;
+local points are re-evaluated using a content-addressed spectrum key.
+
 ## Requirements
 
 The DeePTB e3 checkpoint for carbon is shipped with this example as

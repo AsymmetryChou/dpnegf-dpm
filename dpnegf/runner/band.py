@@ -842,18 +842,16 @@ class BandGapCalculator:
         if self.k_options["local_refine"] or mass_enabled:
             old_edges = self._band_edges(self._evaluations, occupied)
             position_tol = getattr(self, "effective_mass_options", {}).get("position_tol", 1e-5)
-            adaptive = (
-                mass_enabled
-                and getattr(self, "effective_mass_options", {}).get("sampling_strategy", "adaptive") == "adaptive"
-            )
+            strategy = getattr(self, "effective_mass_options", {}).get("sampling_strategy", "adaptive")
+            quadratic_refinement = mass_enabled and strategy in ("adaptive", "five_point")
             refined = False
-            if adaptive:
+            if quadratic_refinement:
                 refined = self._refine_extrema_quadratic(
                     self._evaluations, evaluate, occupied, xatol=position_tol,
                 )
                 if not refined:
-                    log.info("cal_bandgap: adaptive band-edge refinement failed; falling back to bounded search.")
-            if not adaptive or not refined:
+                    log.info("cal_bandgap: quadratic band-edge refinement failed; falling back to bounded search.")
+            if not quadratic_refinement or not refined:
                 self._refine_extrema(self._evaluations, evaluate, occupied, xatol=position_tol)
             new_edges = self._band_edges(self._evaluations, occupied)
             if convergence:
@@ -1082,6 +1080,21 @@ class BandGapCalculator:
             "cal_bandgap: %d orbitals, %.4g electrons, %d occupied bands; solving bands %d..%d; spectrum solver: %s.",
             sum(atom_norbs), self._electron_count, occupied, ranks[0], ranks[-1], self._resolved_method,
         )
+        five_point_requested = self.effective_mass_options["sampling_strategy"] == "five_point"
+        five_point_isolated = five_point_requested and bool(content_hit or self._legacy_hs_cache_keys)
+        five_point_hs_content = None
+        five_point_spectrum_source = None
+        if five_point_requested:
+            from dpnegf.band.bandgap_cache import hs_blocks_content_fingerprint
+
+            five_point_hs_content = hs_blocks_content_fingerprint(h_blocks, s_blocks)
+            five_point_spectrum_source = _json_fingerprint({
+                "hs_content_fingerprint": five_point_hs_content,
+                "solver_options": self.solver_options,
+                "occupied_bands": occupied,
+                "five_point_isolated": five_point_isolated,
+            })
+        self._five_point_evaluations = {}
         solver_names = set()
         spectrum_cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
 
@@ -1096,13 +1109,22 @@ class BandGapCalculator:
             else:
                 kpoint = np.zeros(3, dtype=float)
                 key = 0.0
-            if key not in self._evaluations:
+            isolated_five_point = source == "effective_mass_five_point" and five_point_isolated
+            evaluations = self._five_point_evaluations if isolated_five_point else self._evaluations
+            if key not in evaluations:
                 kpoint = np.asarray(kpoint, dtype=float).round(12)
-                identity = self._spectrum_identity(kpoint, ranks, occupied)
+                if isolated_five_point:
+                    from dpnegf.band.bandgap_cache import five_point_spectrum_identity
+
+                    identity = five_point_spectrum_identity(
+                        kpoint, ranks, occupied, five_point_hs_content, self.solver_options,
+                    )
+                else:
+                    identity = self._spectrum_identity(kpoint, ranks, occupied)
                 spectrum_path = self._spectrum_cache_path(identity)
                 cached_spectrum = self._load_cached_spectrum(spectrum_path, identity, ranks)
                 migrated = False
-                if cached_spectrum is None:
+                if cached_spectrum is None and not isolated_five_point:
                     for legacy_key in self._legacy_hs_cache_keys:
                         legacy_identity = self._spectrum_identity(
                             kpoint, ranks, occupied, hs_cache_key=legacy_key,
@@ -1115,11 +1137,9 @@ class BandGapCalculator:
                             break
                 if cached_spectrum is None:
                     shift_hint = None
-                    if self._resolved_method == "shift-invert" and self._evaluations:
-                        # Warm start: shift at the band-edge midpoint of the
-                        # nearest already solved k point.
-                        nearest = min(self._evaluations, key=lambda item: abs(item - key))
-                        edge_spectrum = self._evaluations[nearest]["spectrum"]
+                    if self._resolved_method == "shift-invert" and evaluations:
+                        nearest = min(evaluations, key=lambda item: abs(item - key))
+                        edge_spectrum = evaluations[nearest]["spectrum"]
                         shift_hint = 0.5 * (
                             edge_spectrum[occupied][0] + edge_spectrum[occupied + 1][0]
                         )
@@ -1132,13 +1152,13 @@ class BandGapCalculator:
                     self._save_cached_spectrum(
                         spectrum_path, identity, spectrum, ranks, allowance, solver_name, probes,
                     )
-                self._evaluations[key] = {
+                evaluations[key] = {
                     "spectrum": spectrum, "allowance": float(allowance),
                     "solver": solver_name, "inertia_probes": int(probes),
                     "source": source,
                 }
                 solver_names.add(solver_name)
-            return self._evaluations[key]
+            return evaluations[key]
 
         with threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext():
             if mode == "finite":
@@ -1308,6 +1328,7 @@ class BandGapCalculator:
                 mass_calculator = EffectiveMassCalculator(
                     result, evaluate=evaluate, options=self.effective_mass_options,
                     results_path=mass_path, plot=self.output_options["plot"],
+                    spectrum_source=five_point_spectrum_source,
                 )
                 with threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext():
                     result["effective_mass"] = mass_calculator.compute()

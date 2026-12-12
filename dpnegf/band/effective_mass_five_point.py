@@ -1,0 +1,561 @@
+"""Five-point finite-difference effective masses in one dimension."""
+
+from __future__ import annotations
+
+import logging
+import math
+
+import numpy as np
+from scipy.constants import electron_mass, elementary_charge, hbar
+
+log = logging.getLogger(__name__)
+
+_FIVE_POINT_ALGORITHM_VERSION = "five-point-v2"
+_MASS_CONSTANT_EV_A2 = hbar ** 2 / electron_mass / elementary_charge * 1e20
+_COORDINATE_SCALE = 10 ** 12
+_HALF_ZONE_TICKS = _COORDINATE_SCALE // 2
+_FLOAT_ALLOWANCE_FACTOR = 32.0 * np.finfo(np.float64).eps
+
+
+class _BandWindowError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+def _coordinate_tick(value):
+    return int(round(float(value) * _COORDINATE_SCALE))
+
+
+def _mapped_tick(center_tick, offset_tick):
+    coordinate = (center_tick + offset_tick) % _COORDINATE_SCALE
+    if coordinate > _HALF_ZONE_TICKS:
+        coordinate = _COORDINATE_SCALE - coordinate
+    return int(coordinate)
+
+
+def _mass_interval(curvature, uncertainty, mass_constant):
+    magnitude = abs(curvature)
+    if not math.isfinite(magnitude) or magnitude <= 0.0 or magnitude <= uncertainty:
+        return None, None
+    estimate = mass_constant / magnitude
+    interval = [mass_constant / (magnitude + uncertainty), mass_constant / (magnitude - uncertainty)]
+    allowance = max(abs(value - estimate) for value in interval)
+    return interval, float(allowance)
+
+
+def _weighted_measurement(samples, weights, reference=0.0):
+    grouped = {}
+    for sample, weight in zip(samples, weights):
+        key = int(sample["coordinate_tick"])
+        if key not in grouped:
+            grouped[key] = [0.0, float(sample["energy_eV"]) - float(reference), float(sample["difference_allowance_eV"])]
+        grouped[key][0] += float(weight)
+    value = 0.0
+    allowance = 0.0
+    for weight, energy, uncertainty in grouped.values():
+        value += weight * energy
+        allowance += abs(weight) * uncertainty
+    return float(value), float(allowance)
+
+
+def _check_band_window(records, rank, n_orbitals, center_tick):
+    if n_orbitals is None:
+        raise _BandWindowError("insufficient_band_window")
+    neighbours = []
+    if rank > 1:
+        neighbours.append(rank - 1)
+    if rank < int(n_orbitals):
+        neighbours.append(rank + 1)
+    minimum = math.inf
+    peripheral_degenerate = False
+    for coordinate_tick, item in records.items():
+        spectrum = item["spectrum"]
+        if rank not in spectrum or any(neighbour not in spectrum for neighbour in neighbours):
+            raise _BandWindowError("insufficient_band_window")
+        energy, allowance = spectrum[rank]
+        for neighbour in neighbours:
+            neighbour_energy, neighbour_allowance = spectrum[neighbour]
+            separation = abs(float(energy) - float(neighbour_energy))
+            minimum = min(minimum, separation)
+            tolerance = max(1e-7, 10.0 * (float(allowance) + float(neighbour_allowance)))
+            if separation <= tolerance:
+                if coordinate_tick == center_tick:
+                    raise _BandWindowError("degenerate_edge")
+                peripheral_degenerate = True
+    return minimum, peripheral_degenerate
+
+
+def evaluate_five_point_template(
+    records,
+    offsets_ticks,
+    center_tick,
+    rank,
+    curvature_sign,
+    reciprocal_norm,
+    options,
+    n_orbitals=None,
+    previous=None,
+    mass_constant=_MASS_CONSTANT_EV_A2,
+):
+    """Evaluate curvature, gradient, and propagated errors for one template."""
+    step_ticks = int(max(abs(offset) for offset in offsets_ticks))
+    step_fractional = step_ticks / _COORDINATE_SCALE
+    step = step_fractional * float(reciprocal_norm)
+    if step_ticks <= 0 or step_ticks % 2 or step <= 0.0:
+        raise ValueError("The five-point step must be positive, even in ticks, and have a finite physical scale.")
+
+    samples = []
+    records_by_tick = {}
+    energies = []
+    for offset_tick in offsets_ticks:
+        coordinate_tick = _mapped_tick(center_tick, offset_tick)
+        item = records[coordinate_tick]
+        records_by_tick[coordinate_tick] = item
+        if rank not in item["spectrum"]:
+            raise _BandWindowError("insufficient_band_window")
+        energy, allowance = item["spectrum"][rank]
+        energy = float(energy)
+        allowance = float(allowance)
+        if not math.isfinite(energy) or not math.isfinite(allowance) or allowance < 0.0:
+            raise ValueError("Spectrum energies and allowances must be finite, with nonnegative allowances.")
+        energies.append(energy)
+        samples.append({
+            "offset_fractional": offset_tick / _COORDINATE_SCALE,
+            "coordinate_fractional": coordinate_tick / _COORDINATE_SCALE,
+            "coordinate_tick": coordinate_tick,
+            "energy_eV": energy,
+            "allowance_eV": allowance,
+        })
+
+    symmetric_center = center_tick in (0, _HALF_ZONE_TICKS)
+    expected_unique = 3 if symmetric_center else 5
+    if len(records_by_tick) != expected_unique:
+        raise _BandWindowError("stencil_unavailable")
+    minimum_separation, peripheral_degenerate = _check_band_window(
+        records_by_tick, rank, n_orbitals, center_tick,
+    )
+
+    floating_allowance = _FLOAT_ALLOWANCE_FACTOR * max(1.0, max(abs(value) for value in energies))
+    for sample in samples:
+        sample["difference_allowance_eV"] = float(max(sample["allowance_eV"], floating_allowance))
+
+    h2 = step ** 2
+    center_energy = samples[2]["energy_eV"]
+    curvature_weights = np.asarray([-1.0, 16.0, -30.0, 16.0, -1.0]) / (3.0 * h2)
+    gradient_weights = np.asarray([1.0, -8.0, 0.0, 8.0, -1.0]) / (6.0 * step)
+    full_weights = np.asarray([1.0, 0.0, -2.0, 0.0, 1.0]) / h2
+    half_weights = np.asarray([0.0, 1.0, -2.0, 1.0, 0.0]) / ((step / 2.0) ** 2)
+    curvature, curvature_spectral = _weighted_measurement(samples, curvature_weights, reference=center_energy)
+    full_difference, _ = _weighted_measurement(samples, full_weights, reference=center_energy)
+    half_difference, _ = _weighted_measurement(samples, half_weights, reference=center_energy)
+    if symmetric_center:
+        gradient = 0.0
+        gradient_spectral = 0.0
+    else:
+        gradient, gradient_spectral = _weighted_measurement(samples, gradient_weights, reference=center_energy)
+
+    same_center = previous is not None and int(previous["center_tick"]) == center_tick
+    curvature_discretization = max(
+        abs(curvature - half_difference),
+        abs(curvature - float(previous["curvature_eV_A2"])) if same_center else 0.0,
+    ) if same_center else 0.0
+    gradient_discretization = (
+        abs(gradient - float(previous["gradient_eV_A"])) if same_center and not symmetric_center else 0.0
+    )
+    curvature_uncertainty = float(curvature_spectral + curvature_discretization)
+    gradient_uncertainty = float(gradient_spectral + gradient_discretization)
+    magnitude = abs(curvature)
+    sign_ok = math.isfinite(curvature) and curvature * float(curvature_sign) > 0.0
+    estimate = float(mass_constant / magnitude) if sign_ok and magnitude > 1e-12 else None
+    mass_interval, mass_allowance = _mass_interval(curvature, curvature_uncertainty, mass_constant)
+    spectral_interval, spectral_mass_allowance = _mass_interval(curvature, curvature_spectral, mass_constant)
+    budget = float(options["absolute_tol"]) + float(options["relative_tol"]) * estimate if estimate is not None else None
+
+    position_error = None
+    position_limit = min(float(options["position_tol"]), step_fractional / 10.0)
+    if symmetric_center and magnitude > curvature_uncertainty:
+        position_error = 0.0
+    elif magnitude > curvature_uncertainty:
+        position_error = float(
+            (abs(gradient) + gradient_uncertainty)
+            / ((magnitude - curvature_uncertainty) * float(reciprocal_norm))
+        )
+    position_ok = position_error is not None and position_error <= position_limit
+
+    center_allowance = samples[2]["difference_allowance_eV"]
+    extremum_ok = True
+    for index in (1, 3):
+        neighbour = samples[index]
+        difference = float(curvature_sign) * (center_energy - neighbour["energy_eV"])
+        tolerance = center_allowance + neighbour["difference_allowance_eV"]
+        extremum_ok = extremum_ok and difference <= tolerance
+
+    vertex_offset = 0.0 if symmetric_center else None
+    if not symmetric_center and magnitude > 1e-14:
+        vertex_offset = float(-gradient / (curvature * float(reciprocal_norm)))
+    return {
+        "window_index": 0,
+        "density_level": 0,
+        "sampling_strategy": "five_point",
+        "center_fractional": center_tick / _COORDINATE_SCALE,
+        "center_tick": int(center_tick),
+        "center_energy_eV": float(center_energy),
+        "half_width_fractional": float(step_fractional),
+        "step_fractional": float(step_fractional),
+        "step_inv_angstrom": float(step),
+        "step_ticks": int(step_ticks),
+        "n_points": 5,
+        "mass_over_m0": estimate,
+        "curvature_eV_A2": float(curvature),
+        "curvature_allowance_eV_A2": curvature_uncertainty,
+        "curvature_spectral_allowance_eV_A2": float(curvature_spectral),
+        "curvature_discretization_eV_A2": float(curvature_discretization),
+        "full_second_difference_eV_A2": float(full_difference),
+        "half_second_difference_eV_A2": float(half_difference),
+        "gradient_eV_A": float(gradient),
+        "gradient_allowance_eV_A": gradient_uncertainty,
+        "gradient_spectral_allowance_eV_A": float(gradient_spectral),
+        "gradient_discretization_eV_A": float(gradient_discretization),
+        "mass_allowance_over_m0": mass_allowance,
+        "mass_error_budget_over_m0": budget,
+        "mass_interval_over_m0": mass_interval,
+        "spectral_mass_interval_over_m0": spectral_interval,
+        "spectral_mass_allowance_over_m0": spectral_mass_allowance,
+        "position_error_fractional": position_error,
+        "position_limit_fractional": float(position_limit),
+        "position_ok": bool(position_ok),
+        "extremum_ok": bool(extremum_ok),
+        "min_band_separation_eV": float(minimum_separation),
+        "peripheral_degeneracy": bool(peripheral_degenerate),
+        "fit_coefficients": [float(center_energy), float(gradient), float(curvature)],
+        "fit_residual_eV": None,
+        "fit_vertex_offset_fractional": vertex_offset,
+        "valid": bool(sign_ok and magnitude > curvature_uncertainty and not peripheral_degenerate),
+        "reason": "degenerate_neighbor" if peripheral_degenerate else None,
+        "samples": samples,
+    }
+
+
+def _resolvable_extrema(seed_spectra, rank, curvature_sign, center, half_width):
+    points = sorted(
+        (float(coordinate), spectrum) for coordinate, spectrum in seed_spectra
+        if rank in spectrum and abs(float(coordinate) - center) <= half_width + 1e-12
+    )
+    extrema = []
+    for index, (coordinate, spectrum) in enumerate(points):
+        if math.isclose(coordinate, center, abs_tol=1e-12):
+            continue
+        neighbours = []
+        if index > 0:
+            neighbours.append(points[index - 1])
+        if index + 1 < len(points):
+            neighbours.append(points[index + 1])
+        if not neighbours:
+            continue
+        energy, allowance = spectrum[rank]
+        resolved = True
+        for _, neighbour_spectrum in neighbours:
+            neighbour_energy, neighbour_allowance = neighbour_spectrum[rank]
+            tolerance = max(1e-12, float(allowance) + float(neighbour_allowance))
+            if float(curvature_sign) * (float(energy) - float(neighbour_energy)) >= -tolerance:
+                resolved = False
+                break
+        if resolved:
+            extrema.append(coordinate)
+    return extrema
+
+
+def _aligned_step(center_tick, requested, max_refinements, bracket, extrema, moved):
+    center = center_tick / _COORDINATE_SCALE
+    limit = float(requested)
+    if center_tick not in (0, _HALF_ZONE_TICKS):
+        limit = min(limit, 0.9 * min(center, 0.5 - center))
+    for coordinate in extrema:
+        distance = abs(coordinate - center)
+        if distance > 0.0:
+            limit = min(limit, 0.9 * distance)
+    if moved:
+        lower, upper = bracket
+        if center_tick == 0:
+            if upper > center:
+                limit = min(limit, 0.9 * (upper - center))
+        elif center_tick == _HALF_ZONE_TICKS:
+            if center > lower:
+                limit = min(limit, 0.9 * (center - lower))
+        else:
+            limit = min(limit, 0.9 * (center - lower), 0.9 * (upper - center))
+    quantum = 2 ** (int(max_refinements) + 1)
+    ticks = int(math.floor(limit * _COORDINATE_SCALE / quantum)) * quantum
+    return ticks if ticks >= quantum and math.isfinite(limit) and limit > 0.0 else None
+
+
+def _result(edge, fit, history, status, shifts):
+    converged = status == "converged"
+    estimate = fit.get("mass_over_m0") if fit else None
+    final_center = edge["center"]
+    final_k = list(map(float, edge["seed_k_fractional"]))
+    final_k[edge["axis"]] = float(final_center)
+    result = {
+        "status": status,
+        "converged": converged,
+        "reason": None if converged else status,
+        "algorithm_version": _FIVE_POINT_ALGORITHM_VERSION,
+        "sampling_strategy": "five_point",
+        "mass_over_m0": estimate if converged else None,
+        "last_estimate_over_m0": estimate,
+        "band_index": int(edge["rank"]),
+        "seed_k_fractional": list(map(float, edge["seed_k_fractional"])),
+        "k_fractional": final_k,
+        "seed_edge_energy_eV": float(edge["seed_edge_energy"]),
+        "edge_energy_eV": float(edge["center_energy"]),
+        "curvature_eV_A2": fit.get("curvature_eV_A2") if fit else None,
+        "curvature_allowance_eV_A2": fit.get("curvature_allowance_eV_A2") if fit else None,
+        "mass_allowance_over_m0": fit.get("mass_allowance_over_m0") if fit else None,
+        "fit_half_width_fractional": fit.get("half_width_fractional") if fit else None,
+        "fit_window_index": fit.get("window_index") if fit else None,
+        "fit_density_level": 0 if fit else None,
+        "fit_residual_eV": None,
+        "fit_vertex_offset_fractional": fit.get("fit_vertex_offset_fractional") if fit else None,
+        "step_fractional": fit.get("step_fractional") if fit else None,
+        "step_inv_angstrom": fit.get("step_inv_angstrom") if fit else None,
+        "gradient_eV_A": fit.get("gradient_eV_A") if fit else None,
+        "position_error_fractional": fit.get("position_error_fractional") if fit else None,
+        "min_band_separation_eV": fit.get("min_band_separation_eV") if fit else None,
+        "mass_interval_over_m0": fit.get("mass_interval_over_m0") if fit else None,
+        "n_center_shifts": int(shifts),
+        "history": history,
+    }
+    return result
+
+
+def compute_five_point_edge(
+    rank,
+    seed_center,
+    curvature_sign,
+    reciprocal_norm,
+    options,
+    evaluate,
+    n_orbitals,
+    initial_half_width,
+    axis,
+    seed_k_fractional,
+    seed_edge_energy,
+    seed_spectra=(),
+    state=None,
+    checkpoint=None,
+    mass_constant=_MASS_CONSTANT_EV_A2,
+):
+    """Compute one carrier edge using validated, same-center five-point templates."""
+    rank = int(rank)
+    seed_tick = _coordinate_tick(seed_center)
+    if not 0 <= seed_tick <= _HALF_ZONE_TICKS:
+        raise ValueError("The five-point seed must lie in the half Brillouin zone [0, 0.5].")
+    max_refinements = int(options["max_refinements"])
+    history = list((state or {}).get("history", []))
+    shifts = int((state or {}).get("n_center_shifts", 0))
+    center_tick = int((state or {}).get("next_center_tick", seed_tick))
+    level = int((state or {}).get("next_level", 0))
+    step_ticks = (state or {}).get("next_step_ticks")
+
+    if state:
+        bracket = tuple((state or {}).get("bracket", [0.0, 0.5]))
+        extrema = list((state or {}).get("other_extrema", []))
+        requested = float((state or {}).get("requested_half_width", initial_half_width))
+    else:
+        seed = seed_tick / _COORDINATE_SCALE
+        requested = float(initial_half_width)
+        extrema = _resolvable_extrema(seed_spectra, rank, curvature_sign, seed, requested)
+        lower = max([0.0, seed - requested, *[value for value in extrema if value < seed]])
+        upper = min([0.5, seed + requested, *[value for value in extrema if value > seed]])
+        bracket = (lower, upper)
+        step_ticks = _aligned_step(
+            seed_tick, requested, max_refinements, bracket, extrema, moved=False,
+        )
+
+    center_energy = (state or {}).get("center_energy")
+    if center_energy is None:
+        if history and int(history[-1]["center_tick"]) == center_tick:
+            center_energy = history[-1]["center_energy_eV"]
+        else:
+            center_energy = seed_edge_energy
+    edge = {
+        "rank": rank,
+        "axis": int(axis),
+        "seed_k_fractional": seed_k_fractional,
+        "seed_edge_energy": seed_edge_energy,
+        "center": center_tick / _COORDINATE_SCALE,
+        "center_energy": float(center_energy),
+    }
+    records = {}
+
+    def get_record(coordinate_tick):
+        if coordinate_tick not in records:
+            records[coordinate_tick] = evaluate(
+                coordinate_tick / _COORDINATE_SCALE,
+                source="effective_mass_five_point",
+            )
+        return records[coordinate_tick]
+
+    def commit(result=None):
+        if checkpoint is None:
+            return
+        payload = {
+            "sampling_strategy": "five_point",
+            "seed_center": seed_tick / _COORDINATE_SCALE,
+            "next_center_tick": int(center_tick),
+            "next_level": int(level),
+            "next_step_ticks": None if step_ticks is None else int(step_ticks),
+            "requested_half_width": float(requested),
+            "bracket": [float(bracket[0]), float(bracket[1])],
+            "other_extrema": [float(value) for value in extrema],
+            "n_center_shifts": int(shifts),
+            "center_energy": float(edge["center_energy"]),
+            "history": list(history),
+        }
+        if result is not None:
+            payload["result"] = result
+        checkpoint(payload)
+
+    def finish(status, fit=None):
+        fit = history[-1] if fit is None and history else fit
+        edge["center"] = center_tick / _COORDINATE_SCALE
+        result = _result(edge, fit, list(history), status, shifts)
+        if fit is not None:
+            fit["reason"] = None if status == "converged" else status
+        commit(result)
+        log.info(
+            "effective mass band %d: five-point level=%d, shifts=%d, status=%s, estimate=%s m0.",
+            rank, level, shifts, status,
+            f"{result['last_estimate_over_m0']:.6g}" if result["last_estimate_over_m0"] is not None else "unresolved",
+        )
+        return result
+
+    while True:
+        if step_ticks is None or step_ticks <= 0:
+            return finish("stencil_unavailable", fit=None)
+        previous = None
+        if level > 0 and history:
+            candidate = history[-1]
+            if (
+                int(candidate["center_tick"]) == center_tick
+                and int(candidate["window_index"]) == level - 1
+                and candidate.get("valid", False)
+            ):
+                previous = candidate
+        offsets = (-step_ticks, -step_ticks // 2, 0, step_ticks // 2, step_ticks)
+        template_records = {}
+        try:
+            for offset in offsets:
+                coordinate_tick = _mapped_tick(center_tick, offset)
+                if coordinate_tick not in template_records:
+                    template_records[coordinate_tick] = get_record(coordinate_tick)
+            if rank in template_records[center_tick]["spectrum"]:
+                edge["center_energy"] = float(template_records[center_tick]["spectrum"][rank][0])
+            fit = evaluate_five_point_template(
+                template_records, offsets, center_tick, rank, curvature_sign,
+                reciprocal_norm, options, n_orbitals=n_orbitals, previous=previous,
+                mass_constant=mass_constant,
+            )
+        except _BandWindowError as exc:
+            return finish(exc.status)
+        fit["window_index"] = int(level)
+        history.append(fit)
+
+        curvature = float(fit["curvature_eV_A2"])
+        magnitude = abs(curvature)
+        sign_ok = curvature * float(curvature_sign) > 0.0 and math.isfinite(curvature)
+        spectral_allowance = float(fit["curvature_spectral_allowance_eV_A2"])
+        raw_allowance = max(sample["allowance_eV"] for sample in fit["samples"])
+        if fit["peripheral_degeneracy"]:
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("degenerate_edge", fit)
+        if magnitude <= 1e-12 and raw_allowance == 0.0:
+            return finish("unresolved_curvature", fit)
+        if not sign_ok:
+            return finish("wrong_curvature_sign", fit)
+        spectral_budget = fit["spectral_mass_allowance_over_m0"]
+        if (
+            magnitude <= spectral_allowance
+            or spectral_budget is None
+            or spectral_budget > fit["mass_error_budget_over_m0"]
+        ):
+            return finish("spectral_resolution_limited", fit)
+        if magnitude <= fit["curvature_allowance_eV_A2"]:
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("unresolved_curvature", fit)
+
+        if not fit["position_ok"] or not fit["extremum_ok"]:
+            gradient_resolved = abs(fit["gradient_eV_A"]) > fit["gradient_allowance_eV_A"]
+            can_move = (
+                center_tick not in (0, _HALF_ZONE_TICKS)
+                and gradient_resolved
+                and fit["fit_vertex_offset_fractional"] is not None
+                and shifts < 2
+            )
+            if can_move:
+                maximum_shift = fit["step_fractional"] / 2.0
+                shift = float(np.clip(fit["fit_vertex_offset_fractional"], -maximum_shift, maximum_shift))
+                candidate = center_tick / _COORDINATE_SCALE + shift
+                candidate = float(np.clip(candidate, bracket[0], bracket[1]))
+                candidate_tick = min(_HALF_ZONE_TICKS, max(0, _coordinate_tick(candidate)))
+                if candidate_tick != center_tick:
+                    candidate_item = get_record(candidate_tick)
+                    if rank not in candidate_item["spectrum"]:
+                        return finish("insufficient_band_window", fit)
+                    candidate_energy, candidate_allowance = candidate_item["spectrum"][rank]
+                    center_item = template_records[center_tick]
+                    center_energy, center_allowance = center_item["spectrum"][rank]
+                    improvement = float(curvature_sign) * (float(candidate_energy) - float(center_energy))
+                    tolerance = max(1e-12, float(candidate_allowance) + float(center_allowance))
+                    if improvement <= tolerance:
+                        center_tick = candidate_tick
+                        edge["center_energy"] = float(candidate_energy)
+                        shifts += 1
+                        level = 0
+                        requested = fit["step_fractional"]
+                        step_ticks = _aligned_step(
+                            center_tick, requested, max_refinements, bracket, extrema, moved=True,
+                        )
+                        commit()
+                        continue
+                    if level < max_refinements:
+                        level += 1
+                        step_ticks //= 2
+                        commit()
+                        continue
+                    return finish("edge_position_unresolved", fit)
+            if level < max_refinements and (
+                fit["gradient_discretization_eV_A"] > fit["gradient_spectral_allowance_eV_A"]
+                or fit["curvature_discretization_eV_A2"] > fit["curvature_spectral_allowance_eV_A2"]
+            ):
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("edge_position_unresolved", fit)
+
+        mass_allowance = fit["mass_allowance_over_m0"]
+        if mass_allowance is None or mass_allowance > fit["mass_error_budget_over_m0"]:
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("not_converged", fit)
+        if level == 0 or previous is None:
+            if level < max_refinements:
+                level += 1
+                step_ticks //= 2
+                commit()
+                continue
+            return finish("not_converged", fit)
+        return finish("converged", fit)

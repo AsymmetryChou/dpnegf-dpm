@@ -870,8 +870,8 @@ def validate_cal_bandgap_options(data):
         value = effective_mass[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
-    if effective_mass["sampling_strategy"] not in ("nested", "adaptive"):
-        raise ValueError("effective_mass_options.sampling_strategy must be 'nested' or 'adaptive'.")
+    if effective_mass["sampling_strategy"] not in ("nested", "adaptive", "five_point"):
+        raise ValueError("effective_mass_options.sampling_strategy must be 'nested', 'adaptive', or 'five_point'.")
     half_width = effective_mass["initial_half_width"]
     if half_width is not None and (
         isinstance(half_width, bool) or not isinstance(half_width, (int, float))
@@ -1045,13 +1045,13 @@ def cal_bandgap():
             Argument("absolute_tol", [float, int], optional=True, default=0.01,
                      doc="Absolute effective-mass tolerance in units of the free-electron mass."),
             Argument("position_tol", [float, int], optional=True, default=1e-5,
-                     doc="Fractional axial position tolerance used for band-edge refinement."),
+                     doc="Fractional axial tolerance for band-edge refinement and five-point stationary-position validation."),
             Argument("initial_half_width", [float, int, None], optional=True, default=None,
-                     doc="Initial fractional local fitting half-width; null selects it from the converged k grid."),
+                     doc="Initial fractional local half-width (an upper bound for five_point); null selects it from the converged k grid."),
             Argument("max_refinements", int, optional=True, default=4,
-                     doc="Maximum density refinement level per local fitting window (at least 2)."),
+                     doc="Maximum refinement level: density per nested window, or same-center halvings after the initial five-point template (at least 2)."),
             Argument("sampling_strategy", str, optional=True, default="adaptive",
-                     doc="Local sampling algorithm: nested uses the original 5/9/17 grids; adaptive reuses nonuniform samples with real-vertex validation and nested fallback."),
+                     doc="Local sampling algorithm: nested uses 5/9/17 grids; adaptive reuses nonuniform samples; five_point uses Richardson-extrapolated five-point derivatives, stationary-edge validation, and same-center step halving."),
         ]),
         Argument("cache_options", dict, optional=True, default={}, sub_fields=[
             Argument("use_saved", bool, optional=True, default=True,

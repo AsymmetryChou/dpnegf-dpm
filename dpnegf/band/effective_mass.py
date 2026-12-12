@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,10 @@ from dpnegf.band.bandgap_cache import (
     _atomic_write_json,
     _json_fingerprint,
     bandgap_result_identity,
+)
+from dpnegf.band.effective_mass_five_point import (
+    _FIVE_POINT_ALGORITHM_VERSION,
+    compute_five_point_edge,
 )
 
 log = logging.getLogger(__name__)
@@ -41,18 +46,21 @@ class EffectiveMassCalculator:
         evaluate (callable, optional): Function accepting one fractional axial
             coordinate and returning an ordered-spectrum record. It is supplied
             directly for in-process calculations or restored from cache.
-        options (dict, optional): Local fitting and convergence controls.
+        options (dict, optional): Local sampling and convergence controls.
         results_path (str or pathlib.Path, optional): Directory for independent
             effective-mass state and result files.
         plot (bool): Whether to write a local-fit plot when output is enabled.
         inspection (BandGapCacheInspection, optional): Cache inspection used by
             a standalone restored calculation.
+        spectrum_source (str, optional): Stable numerical-spectrum identity used
+            to validate five-point resume state.
     """
 
     def __init__(self, bandgap_result, evaluate=None, options=None,
-                 results_path=None, plot=False, inspection=None):
+                 results_path=None, plot=False, inspection=None, spectrum_source=None):
         self.bandgap_result = bandgap_result
         self._evaluate = evaluate
+        self.spectrum_source = spectrum_source or getattr(evaluate, "spectrum_source", None)
         self.options = dict(options or {})
         for key, value in {
             "relative_tol": 0.05,
@@ -83,6 +91,10 @@ class EffectiveMassCalculator:
             "algorithm_version": _ALGORITHM_VERSION,
             "options": legacy_options,
         })
+        if self.options["sampling_strategy"] == "five_point":
+            if self.spectrum_source is None and (inspection is None or evaluate is not None):
+                self.spectrum_source = "unstable:" + uuid.uuid4().hex
+            self._update_five_point_identity()
         self.axis = bandgap_result.get("periodic_axis")
         self.reciprocal_vector = self._reciprocal_vector()
         self.reciprocal_norm = float(np.linalg.norm(self.reciprocal_vector)) if self.reciprocal_vector is not None else None
@@ -156,6 +168,16 @@ class EffectiveMassCalculator:
                 raise ValueError("The periodic cell vector must be nonzero for effective mass.")
             return 2.0 * np.pi * vector / norm2
 
+    def _update_five_point_identity(self):
+        if self.options["sampling_strategy"] != "five_point" or self.spectrum_source is None:
+            return
+        self._options_identity = _json_fingerprint({
+            "algorithm_version": _ALGORITHM_VERSION,
+            "five_point_algorithm_version": _FIVE_POINT_ALGORITHM_VERSION,
+            "options": self.options,
+            "spectrum_source": self.spectrum_source,
+        })
+
     def _ensure_evaluator(self):
         if self._evaluate is not None:
             return
@@ -164,14 +186,16 @@ class EffectiveMassCalculator:
             raise BandGapNotConvergedError(messages)
         self._session = BandGapEvaluationSession.from_inspection(self.inspection)
         self._evaluate = self._session.evaluate
+        self.spectrum_source = self._session.spectrum_source
+        self._update_five_point_identity()
 
     def _validate_options(self):
         for key in ("relative_tol", "absolute_tol", "position_tol"):
             value = self.options[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"effective_mass_options.{key} must be finite and positive.")
-        if self.options["sampling_strategy"] not in ("nested", "adaptive"):
-            raise ValueError("effective_mass_options.sampling_strategy must be 'nested' or 'adaptive'.")
+        if self.options["sampling_strategy"] not in ("nested", "adaptive", "five_point"):
+            raise ValueError("effective_mass_options.sampling_strategy must be 'nested', 'adaptive', or 'five_point'.")
         half_width = self.options["initial_half_width"]
         if half_width is not None and (
             isinstance(half_width, bool) or not isinstance(half_width, (int, float))
@@ -229,6 +253,9 @@ class EffectiveMassCalculator:
             "options": self.options,
             "edges": self._edge_states,
         }
+        if self.options["sampling_strategy"] == "five_point":
+            payload["five_point_algorithm_version"] = _FIVE_POINT_ALGORITHM_VERSION
+            payload["spectrum_source"] = self.spectrum_source
         _atomic_write_json(self.results_path / "state.json", payload)
 
     def _initial_half_width(self):
@@ -244,6 +271,18 @@ class EffectiveMassCalculator:
             differences = [b - a for a, b in zip(coordinates, coordinates[1:]) if b - a > 1e-8]
             spacing = float(np.median(differences)) if differences else 0.0625
         return min(2.0 * spacing, 0.125)
+
+    def _five_point_initial_half_width(self):
+        if self.options["initial_half_width"] is not None:
+            return float(self.options["initial_half_width"])
+        levels = self.bandgap_result.get("k_convergence") or []
+        if levels and int(levels[-1].get("nk", 1)) > 1:
+            return 0.5 / (int(levels[-1]["nk"]) - 1)
+        coordinates = sorted(
+            float(point[self.axis]) for point in self.bandgap_result.get("kpoints_fractional", [])
+        )
+        differences = [b - a for a, b in zip(coordinates, coordinates[1:]) if b - a > 0.0]
+        return float(np.median(differences)) if differences else 0.03125
 
     def _is_close(self, first, second):
         if first is None or second is None:
@@ -629,6 +668,36 @@ class EffectiveMassCalculator:
         }
         return self._compute_edge_nested(label)
 
+    def _compute_edge_five_point(self, label):
+        edge = self._edge_definition(label)
+        saved = self._edge_states.get(label, {})
+        if saved.get("result") is not None:
+            result = dict(saved["result"])
+            result["history"] = saved.get("history", [])
+            return result
+
+        def persist_five_point(state):
+            self._edge_states[label] = state
+            self._persist_state("partially_converged" if state.get("result") else "running")
+
+        return compute_five_point_edge(
+            rank=edge["rank"],
+            seed_center=edge["center"],
+            curvature_sign=edge["sign"],
+            reciprocal_norm=self.reciprocal_norm,
+            options=self.options,
+            evaluate=self._evaluate,
+            n_orbitals=self.bandgap_result.get("n_orbitals"),
+            initial_half_width=self._five_point_initial_half_width(),
+            axis=self.axis,
+            seed_k_fractional=edge["k_fractional"],
+            seed_edge_energy=edge["edge_energy"],
+            seed_spectra=self._seeded_spectrum_records(),
+            state=saved if saved.get("sampling_strategy") == "five_point" else None,
+            checkpoint=persist_five_point,
+            mass_constant=_MASS_CONSTANT_EV_A2,
+        )
+
     def _compute_edge(self, label):
         saved = self._edge_states.get(label, {})
         if (saved.get("result") or {}).get("converged"):
@@ -637,6 +706,8 @@ class EffectiveMassCalculator:
             return result
         if saved.get("fallback_to_nested"):
             return self._compute_edge_nested(label)
+        if self.options["sampling_strategy"] == "five_point":
+            return self._compute_edge_five_point(label)
         if self.options["sampling_strategy"] == "adaptive":
             return self._compute_edge_adaptive(label)
         return self._compute_edge_nested(label)
@@ -831,9 +902,15 @@ class EffectiveMassCalculator:
                 coefficients[0] + coefficients[1] * dense_x
                 + 0.5 * coefficients[2] * dense_x ** 2 - edge["edge_energy_eV"]
             )
-            axis.plot(dense_x, dense_y, "-", label="quadratic fit")
+            axis.plot(dense_x, dense_y, "-", label="local Taylor" if edge.get("sampling_strategy") == "five_point" else "quadratic fit")
             mass = edge.get("mass_over_m0") if edge.get("converged") else edge.get("last_estimate_over_m0")
-            axis.set_title(f"{label}: " + (f"{mass:.4g} m0" if mass is not None else edge.get("status", "unresolved")))
+            if edge.get("sampling_strategy") == "five_point":
+                title = f"{label}: {edge.get('status', 'unresolved')}"
+                if mass is not None:
+                    title += f", {mass:.4g} m0"
+            else:
+                title = f"{label}: " + (f"{mass:.4g} m0" if mass is not None else edge.get("status", "unresolved"))
+            axis.set_title(title)
             axis.set_xlabel("q relative to band edge (Å$^{-1}$)")
             axis.set_ylabel("Energy relative to edge (eV)")
             axis.legend(fontsize=8)
@@ -861,6 +938,8 @@ class EffectiveMassCalculator:
         if self.bandgap_result.get("gap_status") != "positive_gap":
             return self._not_applicable("Electron and hole masses require a converged positive bandgap.")
 
+        if self.options["sampling_strategy"] == "five_point" and self._evaluate is None:
+            self._ensure_evaluator()
         self._load_resume_state()
         try:
             from threadpoolctl import threadpool_limits
@@ -899,7 +978,11 @@ class EffectiveMassCalculator:
             "warnings": [
                 "Effective masses are directional scalar curvatures of the selected ordered bands, not a general effective-mass tensor.",
                 "Dense-solver zero allowances do not constitute certified zero eigenvalue errors.",
-                "Mass allowances are linearized propagations of eigenvalue allowances, not certified bounds.",
+                (
+                    "Five-point mass intervals combine spectrum allowances with finite-difference diagnostics; they are not certified bounds."
+                    if self.options["sampling_strategy"] == "five_point"
+                    else "Mass allowances are linearized propagations of eigenvalue allowances, not certified bounds."
+                ),
             ],
         }
         if self._session is not None:

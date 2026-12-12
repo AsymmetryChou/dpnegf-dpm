@@ -155,6 +155,37 @@ def hs_blocks_within_tolerance(current_h, current_s, cached_h, cached_s):
     return compare_blocks(current_h, cached_h) and compare_blocks(current_s, cached_s)
 
 
+def hs_blocks_content_fingerprint(h_blocks, s_blocks):
+    """Hash the exact real-space arrays used to assemble local spectra."""
+    digest = hashlib.sha256()
+    for label, blocks in (("H", h_blocks), ("S", s_blocks)):
+        digest.update(label.encode("ascii"))
+        if blocks is None:
+            digest.update(b"<none>")
+            continue
+        for key in sorted(blocks):
+            array = np.ascontiguousarray(blocks[key])
+            encoded = key.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+            digest.update(array.dtype.str.encode("ascii"))
+            digest.update(json.dumps(array.shape).encode("ascii"))
+            digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
+def five_point_spectrum_identity(kpoint, ranks, occupied, hs_content_fingerprint, solver_options):
+    return _json_fingerprint({
+        "cache_version": _CACHE_VERSION,
+        "algorithm_version": "five-point-local-spectrum-v1",
+        "hs_content_fingerprint": hs_content_fingerprint,
+        "kpoint_fractional": np.asarray(kpoint, dtype=float).round(12).tolist(),
+        "occupied_bands": int(occupied),
+        "band_indices": list(map(int, ranks)),
+        "solver_options": solver_options,
+    })
+
+
 def _spectrum_identity(kpoint, ranks, occupied, hs_cache_key, solver_options) -> str:
     return _json_fingerprint({
         "cache_version": _CACHE_VERSION,
@@ -458,7 +489,21 @@ class BandGapEvaluationSession:
         self.method = self.solver_options["method"]
         if self.method == "auto":
             self.method = "dense" if self.dimension <= int(self.solver_options["dense_limit"]) else "inertia"
+        self.hs_content_fingerprint = hs_blocks_content_fingerprint(self.h_blocks, self.s_blocks)
+        cache_metadata = bandgap_result.get("cache") or {}
+        self.five_point_isolated = bool(
+            cache_metadata.get("content_hit")
+            or cache_metadata.get("migrated_from_hs_fingerprint")
+            or self.legacy_hs_cache_keys
+        )
+        self.spectrum_source = _json_fingerprint({
+            "hs_content_fingerprint": self.hs_content_fingerprint,
+            "solver_options": self.solver_options,
+            "occupied_bands": self.occupied,
+            "five_point_isolated": self.five_point_isolated,
+        })
         self._evaluations = {}
+        self._five_point_evaluations = {}
         self.cache_counts = {"hits": 0, "misses": 0, "migrations": 0}
 
     @classmethod
@@ -510,6 +555,43 @@ class BandGapEvaluationSession:
             return spectrum, allowance, solver, probes
         raise ValueError(f"Unknown spectrum solver {self.method!r}.")
 
+    def _evaluate_isolated_five_point(self, coordinate, source):
+        key = float(round(coordinate, 12))
+        if key in self._five_point_evaluations:
+            return self._five_point_evaluations[key]
+        kpoint = np.zeros(3, dtype=float)
+        kpoint[self.axis] = key
+        identity = five_point_spectrum_identity(
+            kpoint, self.ranks, self.occupied,
+            self.hs_content_fingerprint, self.solver_options,
+        )
+        path = self.spectrum_cache_dir / f"{identity}.npz"
+        cached = _load_cached_spectrum(path, identity, self.ranks) if self.cache_options["use_saved"] else None
+        if cached is None:
+            shift_hint = None
+            if self.method == "shift-invert" and self._five_point_evaluations:
+                nearest = min(self._five_point_evaluations, key=lambda item: abs(item - key))
+                spectrum = self._five_point_evaluations[nearest]["spectrum"]
+                shift_hint = 0.5 * (
+                    spectrum[self.occupied][0] + spectrum[self.occupied + 1][0]
+                )
+            spectrum, allowance, solver, probes = self._solve(kpoint, shift_hint=shift_hint)
+            self.cache_counts["misses"] += 1
+        else:
+            spectrum, allowance, solver, probes = cached
+            self.cache_counts["hits"] += 1
+        if self.cache_options["save"] and cached is None:
+            _save_cached_spectrum(path, identity, spectrum, self.ranks, allowance, solver, probes)
+        self._five_point_evaluations[key] = {
+            "kpoint": kpoint,
+            "spectrum": spectrum,
+            "allowance": float(allowance),
+            "solver": solver,
+            "inertia_probes": int(probes),
+            "source": source,
+        }
+        return self._five_point_evaluations[key]
+
     def evaluate(self, coordinate, source="effective_mass"):
         """Evaluate one fractional axial coordinate using the shared cache.
 
@@ -527,6 +609,8 @@ class BandGapEvaluationSession:
         coordinate = float(coordinate)
         if not -1e-12 <= coordinate <= 0.5 + 1e-12:
             raise ValueError("One-dimensional k coordinates must lie in [0, 0.5].")
+        if source == "effective_mass_five_point" and self.five_point_isolated:
+            return self._evaluate_isolated_five_point(coordinate, source)
         key = float(round(coordinate, 12))
         if key not in self._evaluations:
             kpoint = np.zeros(3, dtype=float)
